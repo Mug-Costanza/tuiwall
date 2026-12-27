@@ -2354,17 +2354,39 @@ func communityRepoPR(name string) error {
 	defer os.RemoveAll(tmp)
 
 	repoTarget := "Mug-Costanza/tuiwall-presets"
-	repoSSH := "git@github.com:Mug-Costanza/tuiwall-presets.git"
 
 	if currentUser == "Mug-Costanza" {
 		fmt.Println("--> Admin mode: Cloning directly...")
-		err = runGit("", "git", "clone", "--depth=1", repoSSH, tmp)
+		// Clone over HTTPS with gh as the credential helper so the push is
+		// authenticated as the active gh account, whatever the default SSH key is.
+		err = runGit("", "git", "clone", "--depth=1",
+			"--config", "credential.helper=",
+			"--config", "credential.helper=!gh auth git-credential",
+			"https://github.com/"+repoTarget+".git", tmp)
 	} else {
 		fmt.Println("--> Contributor mode: Forking community repo...")
-		err = runGit("", "gh", "repo", "fork", repoTarget, "--clone", "--", "--depth=1", tmp)
+		// `gh repo fork --clone` has no target-directory argument: anything after
+		// `--` is passed to git ahead of the clone URL, so tmp would be read as the
+		// source repo. Fork (a no-op if it already exists), then clone explicitly.
+		err = runGit("", "gh", "repo", "fork", repoTarget, "--clone=false")
+		if err == nil {
+			err = runGit("", "gh", "repo", "clone", currentUser+"/tuiwall-presets", tmp, "--", "--depth=1")
+		}
 	}
 	if err != nil {
 		return fmt.Errorf("failed to prepare repository: %w", err)
+	}
+
+	// Branch before staging files: the preset may already exist upstream, and
+	// untracked copies of its files would block the checkout.
+	branchName := "add-preset-" + name
+	// A fork's main can lag behind upstream; branch from upstream when gh added it.
+	base := "HEAD"
+	if exec.Command("git", "-C", tmp, "rev-parse", "--verify", "-q", "upstream/main").Run() == nil {
+		base = "upstream/main"
+	}
+	if err := runGit(tmp, "git", "checkout", "-b", branchName, base); err != nil {
+		return fmt.Errorf("failed to create branch %s: %w", branchName, err)
 	}
 
 	dstDir := filepath.Join(tmp, "presets", name)
@@ -2393,14 +2415,21 @@ func communityRepoPR(name string) error {
 
 		dstImgPath := filepath.Join(repoImgDir, name+filepath.Ext(foundImg))
 		_ = copyFile(foundImg, dstImgPath, imgInfo.Mode())
+		// The community repo keeps previews only in images/; don't duplicate it.
+		_ = os.Remove(filepath.Join(dstDir, filepath.Base(foundImg)))
 	} else {
 		fmt.Println("--> No preview image found. Tip: Use 'vhs' to generate a demo.gif!")
 	}
 
-	branchName := "add-preset-" + name
-	_ = runGit(tmp, "git", "checkout", "-b", branchName)
-	_ = runGit(tmp, "git", "add", ".")
-	_ = runGit(tmp, "git", "commit", "-m", "New community preset: "+name)
+	if err := runGit(tmp, "git", "add", "."); err != nil {
+		return fmt.Errorf("failed to stage changes: %w", err)
+	}
+	if exec.Command("git", "-C", tmp, "diff", "--cached", "--quiet").Run() == nil {
+		return fmt.Errorf("nothing to submit: preset %q is identical to the community repo", name)
+	}
+	if err := runGit(tmp, "git", "commit", "-m", "New community preset: "+name); err != nil {
+		return fmt.Errorf("failed to commit: %w", err)
+	}
 
 	fmt.Println("--> Pushing to your remote...")
 	if err := runGit(tmp, "git", "push", "-u", "origin", branchName); err != nil {
@@ -2412,6 +2441,7 @@ func communityRepoPR(name string) error {
 		"--title", "Add "+name,
 		"--body", "Submitted via tuiwall CLI",
 		"--repo", repoTarget,
+		"--head", currentUser+":"+branchName,
 	)
 }
 
