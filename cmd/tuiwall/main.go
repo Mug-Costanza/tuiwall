@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bufio"
 	"fmt"
 	"io"
 	"io/fs"
@@ -294,31 +295,6 @@ func parseMetadata(path string) PresetMetadata {
 		}
 	}
 	return meta
-}
-
-func setMasterPTYSizeFromMaxPaneLocked() {
-	if currentPty == nil {
-		return
-	}
-
-	mw, _, err := tmux.MaxPaneSize()
-	if err != nil || mw <= 0 {
-		cw, _, _ := tmux.CurrentClientSize()
-		if cw <= 0 {
-			mw = 80
-		} else {
-			mw = cw
-		}
-	}
-
-	_ = pty.Setsize(currentPty, &pty.Winsize{
-		Rows: uint16(HEADER_HEIGHT),
-		Cols: uint16(mw),
-	})
-
-	if currentCmd != nil && currentCmd.Process != nil {
-		_ = currentCmd.Process.Signal(syscall.SIGWINCH)
-	}
 }
 
 func main() {
@@ -745,9 +721,6 @@ case "enable":
 			fatal(err)
 		}
 
-	case "_update-master-size":
-		_ = exec.Command("pkill", "-SIGWINCH", "-f", "tuiwall _master").Run()
-		return
 	case "_ensure-header":
 		mustInTmux()
 
@@ -771,11 +744,17 @@ case "enable":
 
 		exe := tmux.MustExecutablePath()
 
-		win, err := tmux.CurrentWindowID()
-		if err != nil || strings.TrimSpace(win) == "" {
+		// Hooks pass the target window explicitly; "current window" is unreliable
+		// from run-shell -b (it can resolve to the tuiwall-master session).
+		var win string
+		if len(os.Args) > 2 {
+			win = strings.TrimSpace(os.Args[2])
+		} else if w, err := tmux.CurrentWindowID(); err == nil {
+			win = strings.TrimSpace(w)
+		}
+		if win == "" {
 			return
 		}
-		win = strings.TrimSpace(win)
 
 		// If a header creation is in-flight for this window, do nothing.
 		lk := lockKeyForWindow(win)
@@ -1148,22 +1127,165 @@ func runHeaderWithWriter(out io.Writer) {
 	}
 }
 
-var currentCmd *exec.Cmd
-var cmdMu sync.Mutex
-var currentPty *os.File
+// Each distinct mirror width gets its own preset process, so every header pane
+// renders at its exact width instead of a shared (possibly wider) one.
+type renderGroup struct {
+	width   int
+	clients map[net.Conn]bool
+	// joining holds mirrors waiting for the next preset start. They must not
+	// be handed the running preset's output: the stream would begin at an
+	// arbitrary byte, usually inside an escape sequence, and the rest of that
+	// sequence would show up as literal text in the header.
+	joining map[net.Conn]bool
+	cmd     *exec.Cmd
+	restart bool // a restart was requested since the current preset start
+	stopped bool
+}
 
-func startPresetWithPTY(preset string, clients *[]net.Conn, mu *sync.Mutex) {
-	mu.Lock()
-	clearCmd := []byte("\x1b[2J\x1b[H")
-	for _, conn := range *clients {
-		_, _ = conn.Write(clearCmd)
+// presetRestartSeq precedes every preset start. The previous preset was killed
+// at an arbitrary point, so undo whatever it left half-set (colors, a pending
+// synchronized update) before clearing.
+const presetRestartSeq = "\x1b[?2026l\x1b[0m\x1b[2J\x1b[H"
+
+// mirrorClient is one header pane connected to the master. Only visible
+// mirrors (active window of an attached session) belong to a render group, so
+// headers nobody can see produce no output at all.
+type mirrorClient struct {
+	width   int
+	pane    string // tmux pane ID; empty if the mirror didn't report one
+	visible bool
+	group   *renderGroup
+}
+
+var (
+	groupsMu sync.Mutex
+	groups   = map[int]*renderGroup{}
+	clients  = map[net.Conn]*mirrorClient{}
+)
+
+// killGroupLocked restarts the group's preset (runGroup starts a new one).
+func killGroupLocked(g *renderGroup) {
+	g.restart = true
+	if g.cmd != nil && g.cmd.Process != nil {
+		_ = g.cmd.Process.Kill()
 	}
-	mu.Unlock()
+}
+
+// reconcileClientLocked puts a mirror in the group matching its width if it is
+// visible, or in no group if hidden, starting/stopping groups as needed.
+func reconcileClientLocked(conn net.Conn, mc *mirrorClient) {
+	want := 0
+	if mc.visible && mc.width > 0 {
+		want = mc.width
+	}
+	if mc.group != nil && mc.group.width == want {
+		return
+	}
+	detachClientLocked(conn, mc)
+	if want == 0 {
+		return
+	}
+
+	g := groups[want]
+	if g == nil {
+		g = &renderGroup{width: want, clients: map[net.Conn]bool{}, joining: map[net.Conn]bool{}}
+		groups[want] = g
+		g.joining[conn] = true
+		go runGroup(g)
+	} else {
+		// Presets only redraw what changed, so restart the preset to give the
+		// new client a full frame. It starts receiving at that restart.
+		g.joining[conn] = true
+		killGroupLocked(g)
+	}
+	mc.group = g
+}
+
+func detachClientLocked(conn net.Conn, mc *mirrorClient) {
+	g := mc.group
+	if g == nil {
+		return
+	}
+	mc.group = nil
+	delete(g.clients, conn)
+	delete(g.joining, conn)
+	if len(g.clients)+len(g.joining) == 0 {
+		g.stopped = true
+		killGroupLocked(g)
+		delete(groups, g.width)
+	}
+}
+
+func removeClient(conn net.Conn) {
+	groupsMu.Lock()
+	if mc := clients[conn]; mc != nil {
+		detachClientLocked(conn, mc)
+		delete(clients, conn)
+	}
+	groupsMu.Unlock()
+	conn.Close()
+}
+
+// refreshVisibility pauses mirrors whose pane isn't on screen and resumes
+// those that came back into view.
+func refreshVisibilityLocked(visible map[string]bool) {
+	for conn, mc := range clients {
+		if mc.pane == "" {
+			continue
+		}
+		if v := visible[mc.pane]; v != mc.visible {
+			mc.visible = v
+			reconcileClientLocked(conn, mc)
+		}
+	}
+}
+
+func runGroup(g *renderGroup) {
+	for {
+		groupsMu.Lock()
+		stopped := g.stopped
+		groupsMu.Unlock()
+		if stopped {
+			return
+		}
+		startPresetWithPTY(resolvePreset(), g)
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func broadcast(g *renderGroup, payload []byte) {
+	groupsMu.Lock()
+	conns := make([]net.Conn, 0, len(g.clients))
+	for conn := range g.clients {
+		conns = append(conns, conn)
+	}
+	groupsMu.Unlock()
+
+	for _, conn := range conns {
+		if _, err := conn.Write(payload); err != nil {
+			removeClient(conn)
+		}
+	}
+}
+
+func startPresetWithPTY(preset string, g *renderGroup) {
+	groupsMu.Lock()
+	for conn := range g.joining {
+		g.clients[conn] = true
+		delete(g.joining, conn)
+	}
+	g.restart = false
+	groupsMu.Unlock()
+
+	broadcast(g, []byte(presetRestartSeq))
 
 	script, _ := presetScriptPath(preset)
 	c := exec.Command(getPythonCmd(), "-u", script)
 
-	f, err := pty.Start(c)
+	f, err := pty.StartWithSize(c, &pty.Winsize{
+		Rows: uint16(HEADER_HEIGHT),
+		Cols: uint16(g.width),
+	})
 	if err != nil {
 		return
 	}
@@ -1176,25 +1298,17 @@ func startPresetWithPTY(preset string, clients *[]net.Conn, mu *sync.Mutex) {
 		_ = unix.IoctlSetTermios(fd, setTermiosReq, term)
 	}
 
-	mw, _, err := tmux.MaxPaneSize()
-	if err != nil || mw <= 0 {
-		cw, _, _ := tmux.CurrentClientSize()
-		if cw <= 0 {
-			mw = 80
-		} else {
-			mw = cw
-		}
+	// A restart requested while this preset was starting had no process to
+	// kill yet; honor it now.
+	groupsMu.Lock()
+	if g.stopped || g.restart {
+		groupsMu.Unlock()
+		_ = c.Process.Kill()
+		_ = c.Wait()
+		return
 	}
-
-	_ = pty.Setsize(f, &pty.Winsize{
-		Rows: uint16(HEADER_HEIGHT),
-		Cols: uint16(mw),
-	})
-
-	cmdMu.Lock()
-	currentCmd = c
-	currentPty = f
-	cmdMu.Unlock()
+	g.cmd = c
+	groupsMu.Unlock()
 
 	buf := make([]byte, 32768)
 	for {
@@ -1202,20 +1316,9 @@ func startPresetWithPTY(preset string, clients *[]net.Conn, mu *sync.Mutex) {
 		if err != nil {
 			break
 		}
-		payload := buf[:n]
-
-		mu.Lock()
-		activeClients := make([]net.Conn, 0, len(*clients))
-		for _, conn := range *clients {
-			if _, err := conn.Write(payload); err == nil {
-				activeClients = append(activeClients, conn)
-			} else {
-				conn.Close()
-			}
-		}
-		*clients = activeClients
-		mu.Unlock()
+		broadcast(g, buf[:n])
 	}
+	_ = c.Wait()
 }
 
 func getSocketPath() string {
@@ -1224,6 +1327,47 @@ func getSocketPath() string {
 		base = os.TempDir()
 	}
 	return filepath.Join(base, fmt.Sprintf("tuiwall-%d.sock", os.Getuid()))
+}
+
+// handleMirror reads reports from a mirror connection: "P<pane_id>\n" once,
+// then "W<cols>\n" on every resize.
+func handleMirror(conn net.Conn) {
+	mc := &mirrorClient{visible: true}
+	groupsMu.Lock()
+	clients[conn] = mc
+	groupsMu.Unlock()
+
+	scanner := bufio.NewScanner(conn)
+	for scanner.Scan() {
+		line := scanner.Text()
+		switch {
+		case strings.HasPrefix(line, "P"):
+			pane := strings.TrimPrefix(line, "P")
+			vis, err := tmux.VisiblePanes()
+			groupsMu.Lock()
+			mc.pane = pane
+			if err == nil {
+				mc.visible = vis[pane]
+			}
+			reconcileClientLocked(conn, mc)
+			groupsMu.Unlock()
+		case line == "R":
+			groupsMu.Lock()
+			if mc.group != nil {
+				killGroupLocked(mc.group)
+			}
+			groupsMu.Unlock()
+		case strings.HasPrefix(line, "W"):
+			var w int
+			if _, err := fmt.Sscanf(line, "W%d", &w); err == nil && w > 0 {
+				groupsMu.Lock()
+				mc.width = w
+				reconcileClientLocked(conn, mc)
+				groupsMu.Unlock()
+			}
+		}
+	}
+	removeClient(conn)
 }
 
 func runMaster() {
@@ -1243,11 +1387,12 @@ func runMaster() {
 		<-sigCleanup
 		fmt.Println("\nShutting down tuiwall-master...")
 
-		cmdMu.Lock()
-		if currentCmd != nil && currentCmd.Process != nil {
-			_ = currentCmd.Process.Kill()
+		groupsMu.Lock()
+		for _, g := range groups {
+			g.stopped = true
+			killGroupLocked(g)
 		}
-		cmdMu.Unlock()
+		groupsMu.Unlock()
 
 		_ = os.Remove(socketPath)
 
@@ -1257,70 +1402,38 @@ func runMaster() {
 
 	_ = exec.Command("tmux", "wait-for", "-S", "tuiwall_ready").Run()
 
-	var clients []net.Conn
-	var mu sync.Mutex
+	go watchUserReturn()
 
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGWINCH)
-
-	// Listener for new mirror connections
-	go func() {
-		for {
-			conn, err := l.Accept()
-			if err == nil {
-				mu.Lock()
-				clients = append(clients, conn)
-				mu.Unlock()
-				sigChan <- syscall.SIGWINCH
-			}
-		}
-	}()
-
-	// Orchestrator for Resizing and Preset Switching
+	// Pause/resume headers as they go in and out of view, and restart every
+	// group's preset when the selected preset changes.
 	go func() {
 		lastPreset := resolvePreset()
-		for {
-			select {
-			case <-sigChan:
-				cmdMu.Lock()
-				if currentPty != nil {
-					mw, _, err := tmux.MaxPaneSize()
-					if err != nil || mw <= 0 {
-						cw, _, _ := tmux.CurrentClientSize()
-						mw = cw
-					}
-					if mw <= 0 {
-						mw = 80
-					}
+		for range time.Tick(500 * time.Millisecond) {
+			current := resolvePreset()
+			presetChanged := current != lastPreset
+			lastPreset = current
 
-					_ = pty.Setsize(currentPty, &pty.Winsize{
-						Rows: uint16(HEADER_HEIGHT),
-						Cols: uint16(mw),
-					})
+			vis, visErr := tmux.VisiblePanes()
 
-					if currentCmd != nil && currentCmd.Process != nil {
-						_ = currentCmd.Process.Signal(syscall.SIGWINCH)
-					}
-				}
-				cmdMu.Unlock()
-
-			case <-time.After(500 * time.Millisecond):
-				current := resolvePreset()
-				cmdMu.Lock()
-				if current != lastPreset && currentCmd != nil && currentCmd.Process != nil {
-					_ = currentCmd.Process.Kill()
-					lastPreset = current
-				}
-				cmdMu.Unlock()
+			groupsMu.Lock()
+			if visErr == nil {
+				refreshVisibilityLocked(vis)
 			}
+			if presetChanged {
+				for _, g := range groups {
+					killGroupLocked(g)
+				}
+			}
+			groupsMu.Unlock()
 		}
 	}()
 
-	// Main execution loop
 	for {
-		preset := resolvePreset()
-		startPresetWithPTY(preset, &clients, &mu)
-		time.Sleep(100 * time.Millisecond)
+		conn, err := l.Accept()
+		if err != nil {
+			continue
+		}
+		go handleMirror(conn)
 	}
 }
 
@@ -1648,6 +1761,11 @@ func headerKeyForWindow(windowID string) string {
 
 // Ensure header exists for one window
 func ensureHeaderForWindow(exePath, windowID string) {
+	// Never split the master's own window: it would squash the preset PTY.
+	if tmux.WindowInSession(windowID, "tuiwall-master") {
+		return
+	}
+
 	if existingID, ok := tmux.FindHeaderPaneInWindow(windowID); ok {
 		_ = tmux.ResizePaneHeight(existingID, HEADER_HEIGHT)
 		return
@@ -1734,7 +1852,7 @@ func installHooks(exePath string) {
 
 	_ = tmux.SetGlobalOption("@tuiwall_height", strconv.Itoa(HEADER_HEIGHT))
 
-	inner := "TUIWALL_HOOK=1 " + shellEscape(exePath) + " _ensure-header"
+	inner := "TUIWALL_HOOK=1 " + shellEscape(exePath) + " _ensure-header #{window_id}"
 	hookCmd := "run-shell -b " + shellEscape(inner)
 
 	_ = tmux.SetHookGlobal("after-new-window", hookCmd)
@@ -1754,6 +1872,11 @@ func installHooks(exePath string) {
     		    "while IFS=' ' read -r id flag; do [ \"$flag\" = '1' ] && tmux resize-pane -t \"$id\" -y \"$h\" 2>/dev/null || true; done",
 	)
 	_ = tmux.SetHookGlobal("client-resized", resizeCmd)
+
+	// Redraw a client in full when its terminal regains focus: Terminal.app can
+	// lose what it painted while it was in the background (see presence.go).
+	focusCmd := "run-shell -b " + shellEscape("tmux refresh-client -t '#{hook_client}' >/dev/null 2>&1 || true")
+	_ = tmux.SetHookGlobal("client-focus-in", focusCmd)
 }
 
 // Cleanup Hooks
@@ -1762,6 +1885,7 @@ func removeHooks() {
 	_ = tmux.UnsetHookGlobal("after-split-window")
 	_ = tmux.UnsetHookGlobal("client-attached")
 	_ = tmux.UnsetHookGlobal("client-resized")
+	_ = tmux.UnsetHookGlobal("client-focus-in")
 	_ = tmux.UnsetHookGlobal("tuiwall-height")
 }
 
@@ -2537,6 +2661,18 @@ func runMirror() {
 	// Hide cursor (\x1b[?25l), disable wrap (\x1b[?7l), clear (\x1b[2J), home (\x1b[H)
 	fmt.Print("\x1b[?25l\x1b[?7l\x1b[2J\x1b[H")
 
+	// Tell the master which pane we are (so it can pause us while hidden) and
+	// our width so it renders at exactly this pane's size
+	if paneID := os.Getenv("TMUX_PANE"); paneID != "" {
+		_, _ = fmt.Fprintf(conn, "P%s\n", paneID)
+	}
+	sendWidth := func() {
+		if _, cols, err := pty.Getsize(os.Stdout); err == nil && cols > 0 {
+			_, _ = fmt.Fprintf(conn, "W%d\n", cols)
+		}
+	}
+	sendWidth()
+
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, syscall.SIGWINCH)
 	go func() {
@@ -2545,11 +2681,69 @@ func runMirror() {
 			if paneID != "" {
 				_ = tmux.ResizePaneHeight(paneID, HEADER_HEIGHT)
 			}
-			_ = exec.Command("tuiwall", "_update-master-size").Run()
+			sendWidth()
 		}
 	}()
 
-	if _, err := io.Copy(os.Stdout, conn); err != nil {
-		os.Exit(0)
+	// Coalesce output and flush at a capped frame rate. Passing every update
+	// straight through floods tmux; when macOS throttles the terminal (idle,
+	// App Nap, display sleep) tmux drops output and the outer terminal can be
+	// left with stale cell backgrounds.
+	//
+	// The stream must reach the pane byte for byte: a flush can end anywhere,
+	// including inside an escape sequence, so writing anything of our own
+	// between flushes (or dropping buffered bytes) splits that sequence and its
+	// tail is printed as literal text. Resets and clears come from the master,
+	// in-band, at preset restarts.
+	const frameInterval = time.Second / 15
+
+	var (
+		pendingMu sync.Mutex
+		pending   []byte
+	)
+	done := make(chan struct{})
+	go func() {
+		buf := make([]byte, 32768)
+		for {
+			n, err := conn.Read(buf)
+			if n > 0 {
+				pendingMu.Lock()
+				pending = append(pending, buf[:n]...)
+				pendingMu.Unlock()
+			}
+			if err != nil {
+				close(done)
+				return
+			}
+		}
+	}()
+
+	flush := func() {
+		pendingMu.Lock()
+		out := pending
+		pending = nil
+		pendingMu.Unlock()
+		if len(out) > 0 {
+			_, _ = os.Stdout.Write(out)
+		}
+	}
+
+	ticker := time.NewTicker(frameInterval)
+	defer ticker.Stop()
+	last := time.Now()
+	for {
+		select {
+		case <-ticker.C:
+			// A long gap between ticks means we were suspended/throttled (idle,
+			// App Nap, display sleep). Ask the master for a full repaint.
+			if time.Since(last) > 2*time.Second {
+				_, _ = fmt.Fprint(conn, "R\n")
+			}
+			last = time.Now()
+			flush()
+		case <-done:
+			flush()
+			return
+		}
 	}
 }

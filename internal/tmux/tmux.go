@@ -262,10 +262,13 @@ func CurrentClientSize() (w int, h int, err error) {
 	return wi, hi, nil
 }
 
-// MaxPaneSize returns the size (w,h) of the largest pane currently known to the tmux server.
+// MaxPaneSize returns the size (w,h) of the largest pane in a session that a client is
+// currently attached to. Detached sessions (e.g. one last viewed on a bigger monitor) and the
+// tuiwall-master session keep stale sizes, so they are ignored.
 // "Largest" = greatest width; ties broken by height.
 func MaxPaneSize() (w int, h int, err error) {
-	out, err := run("list-panes", "-a", "-F", "#{pane_width} #{pane_height}")
+	out, err := run("list-panes", "-a", "-F",
+		"#{?#{&&:#{session_attached},#{!=:#{session_name},tuiwall-master}},#{pane_width} #{pane_height},}")
 	if err != nil {
 		return 0, 0, err
 	}
@@ -289,4 +292,55 @@ func MaxPaneSize() (w int, h int, err error) {
 		return 0, 0, fmt.Errorf("could not determine pane sizes")
 	}
 	return bestW, bestH, nil
+}
+
+// VisiblePanes returns the IDs of panes currently on screen: those in the active
+// window of a session with at least one client attached. A pane in a window linked
+// into several sessions counts as visible if any of them shows it.
+func VisiblePanes() (map[string]bool, error) {
+	out, err := run("list-panes", "-a", "-F",
+		"#{pane_id} #{?#{&&:#{session_attached},#{window_active}},1,0}")
+	if err != nil {
+		return nil, err
+	}
+	vis := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		id, flag, ok := strings.Cut(strings.TrimSpace(line), " ")
+		if !ok {
+			continue
+		}
+		if flag == "1" {
+			vis[id] = true
+		} else if !vis[id] {
+			vis[id] = false
+		}
+	}
+	return vis, nil
+}
+
+// WindowInSession reports whether windowID belongs to (or is linked into) the named session.
+func WindowInSession(windowID, session string) bool {
+	out, err := run("list-windows", "-t", session, "-F", "#{window_id}")
+	if err != nil {
+		return false
+	}
+	for _, s := range strings.Split(out, "\n") {
+		if strings.TrimSpace(s) == windowID {
+			return true
+		}
+	}
+	return false
+}
+
+// RedrawAllClients makes tmux redraw every attached client in full.
+func RedrawAllClients() {
+	out, err := run("list-clients", "-F", "#{client_name}")
+	if err != nil {
+		return
+	}
+	for _, name := range strings.Split(out, "\n") {
+		if name = strings.TrimSpace(name); name != "" {
+			_, _ = run("refresh-client", "-t", name)
+		}
+	}
 }
