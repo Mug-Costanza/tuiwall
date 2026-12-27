@@ -486,7 +486,7 @@ case "enable":
 	case "help":
 		usage()
 	case "version":
-		fmt.Println("tuiwall v0.1.0")
+		fmt.Println("tuiwall v0.2.0")
 		return
 
 	case "reset":
@@ -783,7 +783,7 @@ case "enable":
 }
 
 func usage() {
-	fmt.Println(`tuiwall (v0.1.0) - tmux "terminal wallpaper" header
+	fmt.Println(`tuiwall (v0.2.0) - tmux "terminal wallpaper" header
 
 Usage:
   tuiwall enable

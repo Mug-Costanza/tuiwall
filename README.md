@@ -1,4 +1,4 @@
-# tuiwall (v0.1.0)
+# tuiwall (v0.2.0)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 [![Release](https://img.shields.io/github/v/release/Mug-Costanza/tuiwall)](https://github.com/Mug-Costanza/tuiwall/releases)
